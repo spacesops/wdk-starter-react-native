@@ -57,7 +57,7 @@
     "@react-navigation/native": "^7.1.8",
     "@reduxjs/toolkit": "^2.9.0",
     "@spacesops/react-native-bare-kit": "0.11.0-beta.49",
-    "@spacesops/wdk-react-native-core": "^1.0.0-beta.79",
+    "@spacesops/wdk-react-native-core": "1.0.0-beta.84",
     "@spacesprotocol/react-native-libveritas": "^0.4.2",
     "@tetherto/wdk-pricing-bitfinex-http": "^1.0.0-beta.1",
     "@tetherto/wdk-pricing-provider": "^1.0.0-beta.1",
@@ -126,6 +126,7 @@
   "devDependencies": {
     "@types/b4a": "^1.6.5",
     "@types/react": "~19.1.0",
+    "eas-cli": "^27.10.0",
     "eslint": "^9.25.0",
     "eslint-config-expo": "~10.0.0",
     "eslint-config-prettier": "^10.1.8",

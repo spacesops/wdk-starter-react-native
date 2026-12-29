@@ -17,9 +17,12 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
+import { QRCode } from '@tetherto/wdk-uikit-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors } from '@/constants/colors';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -33,9 +36,23 @@ import { useWalletManager } from '@spacesops/wdk-react-native-core';
 import { resolveCurrentWalletId } from '@/utils/resolve-current-wallet-id';
 import { resolveTaprootForScriptPubKey } from '@/utils/resolve-taproot-for-script-pubkey';
 import {
+  isValidSpaceAddress,
   scriptPubKeyHexToTaprootAddress,
+  spaceAddressToScriptPubKeyHex,
+  spaceAddressToTaprootAddress,
+  taprootAddressToSpaceAddress,
   taprootXOnlyPubkeyHexFromScriptPubkeyHex,
 } from '@/utils/taproot-address-to-spk';
+import {
+  encodeSpaceTransferHandoff,
+  transferHandoffFromRow,
+  type SpaceTransferHandoffRecord,
+} from '@/utils/space-transfer-payload';
+import { pollSpaceTransferConfirmation } from '@/utils/space-transfer-watch';
+import {
+  notifyMySpaceRowPatch,
+  requestSpaceTransferPoll,
+} from '@/utils/space-transfer-poll-bridge';
 import getChainsConfig from '@/config/get-chains-config';
 import {
   buildSpacesScanDerivationPaths,
@@ -58,6 +75,7 @@ import {
 } from '@/utils/pointer-payment-fee';
 import { requestPurchaseStatusPoll } from '@/utils/purchase-poll-bridge';
 import { loadPrimaryRecordsFromCertrelay } from '@/utils/load-primary-records-from-certrelay';
+import { readSeqVersionFromRecordsHex } from '@/lib/wire';
 import { formatSpacesVerifyError } from '@/utils/resolve-spaces-query';
 
 const SPACES_API_BASE_URL =
@@ -111,7 +129,38 @@ type MySpaceRow = {
   subsCommitmentRootConfirming?: boolean;
   subsPipelineBatchConfirming?: boolean;
   tenantQuotePaymentConfirmed?: boolean | null;
+  transferTxid?: string;
+  transferRecipient?: string;
+  transferRecipientSpk?: string;
+  transferDirection?: 'send' | 'receive';
+  /** Sender's last record SEQ, carried in the transfer handoff. */
+  transferRecordSeq?: number;
+  /** Sender's broadcast transfer details; kept after confirmation for re-showing the handoff. */
+  transferHandoff?: SpaceTransferHandoffRecord;
+  /** Floor for the next certrelay publish SEQ (from an imported transfer). */
+  minRecordSeq?: number;
+  /** SEQ of this wallet's last successful certrelay publish. */
+  lastPublishedRecordSeq?: number;
 };
+
+async function patchMySpaceRowInStorage(
+  subspaceKey: string,
+  spaceNameLower: string,
+  patch: Partial<MySpaceRow>
+): Promise<void> {
+  notifyMySpaceRowPatch(subspaceKey, spaceNameLower, patch);
+  const stored = await AsyncStorage.getItem('mySpaces');
+  if (!stored) return;
+  const loaded = JSON.parse(stored) as MySpaceRow[];
+  const updated = loaded.map((s) =>
+    s.subspace === subspaceKey && s.spaceName === spaceNameLower ? { ...s, ...patch } : s
+  );
+  await AsyncStorage.setItem('mySpaces', JSON.stringify(updated));
+}
+
+function formatHandoffTime(ms: number | undefined): string {
+  return ms ? new Date(ms).toLocaleString() : '—';
+}
 
 function mergeMySpaceRowIntoSpaceData(
   prev: MySpaceRow | null,
@@ -138,7 +187,33 @@ function mergeMySpaceRowIntoSpaceData(
       space.subsPipelineBatchConfirming ?? prev?.subsPipelineBatchConfirming,
     tenantQuotePaymentConfirmed:
       space.tenantQuotePaymentConfirmed ?? prev?.tenantQuotePaymentConfirmed,
+    transferTxid: space.transferTxid ?? prev?.transferTxid,
+    transferRecipient: space.transferRecipient ?? prev?.transferRecipient,
+    transferRecipientSpk: space.transferRecipientSpk ?? prev?.transferRecipientSpk,
+    transferDirection: space.transferDirection ?? prev?.transferDirection,
+    transferRecordSeq: space.transferRecordSeq ?? prev?.transferRecordSeq,
+    transferHandoff: space.transferHandoff ?? prev?.transferHandoff,
+    minRecordSeq: space.minRecordSeq ?? prev?.minRecordSeq,
+    lastPublishedRecordSeq: space.lastPublishedRecordSeq ?? prev?.lastPublishedRecordSeq,
   };
+}
+
+/** Highest known record SEQ for a handle: certrelay (still verifies pre-transfer) vs stored values. */
+async function resolveSenderRecordSeq(
+  handle: string,
+  row: MySpaceRow | null
+): Promise<number | undefined> {
+  const known = [row?.lastPublishedRecordSeq, row?.minRecordSeq].filter(
+    (n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  );
+  try {
+    const result = await loadPrimaryRecordsFromCertrelay(handle);
+    const relaySeq = readSeqVersionFromRecordsHex(result.recordsHex);
+    if (relaySeq != null) known.push(relaySeq);
+  } catch (e) {
+    console.warn('[Subspace] Send Space: could not read record SEQ from certrelay', e);
+  }
+  return known.length > 0 ? Math.max(...known) : undefined;
 }
 
 /** RPC-derived presence from GET /api/listnums-by-spk (distinct from purchase `status`). */
@@ -192,6 +267,8 @@ async function fetchListnumsBySpk(scriptPubkeyHex: string): Promise<{ nums: unkn
 }
 
 type UpdateOnchainStep = 'intro' | 'quoting' | 'confirm' | 'broadcasting';
+
+type SendSpaceModalStep = 'hidden' | 'quoting' | 'review' | 'broadcasting' | 'handoff';
 
 type TakeOnchainModalStep = 'intro' | 'loading' | 'quote' | 'sending';
 
@@ -758,6 +835,13 @@ export default function SubspaceScreen() {
   const [quotedFeeSats, setQuotedFeeSats] = useState<number | null>(null);
   const [quotedUsdLabel, setQuotedUsdLabel] = useState<string | null>(null);
   const [broadcastParams, setBroadcastParams] = useState<UpdateOnchainHexParams | null>(null);
+  const [sendSpaceModalStep, setSendSpaceModalStep] = useState<SendSpaceModalStep>('hidden');
+  const [sendSpaceRecipient, setSendSpaceRecipient] = useState('');
+  const [sendSpaceQuotedHex, setSendSpaceQuotedHex] = useState('');
+  const [sendSpaceQuotedFeeSats, setSendSpaceQuotedFeeSats] = useState<number | null>(null);
+  const [sendSpaceTransferUri, setSendSpaceTransferUri] = useState('');
+  const [sendSpaceRecordSeq, setSendSpaceRecordSeq] = useState<number | undefined>(undefined);
+  const sendSpaceWatchAbortRef = useRef<AbortController | null>(null);
   const [receiveCertificateLoading, setReceiveCertificateLoading] = useState(false);
   const [hasStoredCertificate, setHasStoredCertificate] = useState(false);
   const [certificateValidateLoading, setCertificateValidateLoading] = useState(false);
@@ -1113,6 +1197,45 @@ export default function SubspaceScreen() {
     return { spk: spks[0], nums: listnumsResults[0].nums };
   }
 
+  /** Sender spk for Send Space — storage, route param, or derive (scan can return before load effect finishes). */
+  const ensureSenderScriptPubKeyHex = useCallback(async (): Promise<string | null> => {
+    const fromParam = typeof scriptPubKeyHexParam === 'string' ? scriptPubKeyHexParam.trim() : '';
+    const fromState = spaceData?.scriptPubKeyHex?.trim() ?? '';
+    if (fromState) return fromState;
+    if (fromParam) return fromParam;
+
+    const spaceLower = spaceName.toLowerCase();
+    try {
+      const stored = await AsyncStorage.getItem('mySpaces');
+      if (stored) {
+        const loaded = JSON.parse(stored) as MySpaceRow[];
+        const row = loaded.find((s) => s.subspace === subspace && s.spaceName === spaceLower);
+        if (row?.scriptPubKeyHex?.trim()) {
+          setSpaceData((prev) => mergeMySpaceRowIntoSpaceData(prev, row, scriptPubKeyHexParam));
+          return row.scriptPubKeyHex.trim();
+        }
+      }
+    } catch (e) {
+      console.warn('[Subspace] ensureSenderScriptPubKeyHex storage:', e);
+    }
+
+    const row: MySpaceRow =
+      spaceData ??
+      ({
+        subspace,
+        spaceName: spaceLower,
+        chainPresence: 'on-chain',
+      } as MySpaceRow);
+    const resolved = await resolveSpkAndListnumsForSubspace(row);
+    if (!resolved?.spk?.trim()) {
+      return null;
+    }
+    setSpaceData((prev) =>
+      mergeMySpaceRowIntoSpaceData(prev, { ...row, scriptPubKeyHex: resolved.spk }, scriptPubKeyHexParam)
+    );
+    return resolved.spk.trim();
+  }, [subspace, spaceName, scriptPubKeyHexParam, spaceData]);
+
   useEffect(() => {
     if (!subspace || !spaceName || !spaceData) return;
     if (!shouldRunListnumsResolution(spaceData)) return;
@@ -1347,12 +1470,18 @@ export default function SubspaceScreen() {
   };
 
   const handleStatusLabel = getStatusText();
+  const transferReadOnly =
+    spaceData?.status === 'sent' ||
+    spaceData?.status === 'sending' ||
+    spaceData?.status === 'receiving';
   /** Edit Attributes: Committed (off-chain cert records) or On-chain. */
   const isEditAttributesEnabled =
     !chainResolutionLoading &&
+    !transferReadOnly &&
     (handleStatusLabel === 'Committed' || handleStatusLabel === 'On-chain');
   /** Edit Fallback writes on-chain data; only once listnums resolved to On-chain. */
-  const isEditFallbackEnabled = !chainResolutionLoading && handleStatusLabel === 'On-chain';
+  const isEditFallbackEnabled =
+    !chainResolutionLoading && !transferReadOnly && handleStatusLabel === 'On-chain';
 
   const handleForHexTool = `${subspace}@${spaceName.toLowerCase()}`;
 
@@ -1365,6 +1494,13 @@ export default function SubspaceScreen() {
     ...(spaceData?.taprootDerivationPath
       ? { taprootDerivationPath: spaceData.taprootDerivationPath }
       : {}),
+    ...(() => {
+      const floor = Math.max(
+        spaceData?.minRecordSeq ?? 0,
+        spaceData?.lastPublishedRecordSeq ?? 0
+      );
+      return floor > 0 ? { minRecordSeq: String(floor) } : {};
+    })(),
   };
 
   const handleEditAttributes = async () => {
@@ -1413,19 +1549,226 @@ export default function SubspaceScreen() {
 
   const showSendSpaceButton =
     !chainResolutionLoading &&
+    !transferReadOnly &&
     (spaceData?.chainPresence === 'on-chain' || handleStatusLabel === 'On-chain');
 
-  const logSendSpaceRecipient = useCallback(
+  const runSendSpaceTransferWatch = useCallback(
+    (row: MySpaceRow) => {
+        if (
+          row.status !== 'sending' ||
+          !row.transferTxid?.trim() ||
+          !row.transferRecipientSpk?.trim()
+        ) {
+          return;
+        }
+        sendSpaceWatchAbortRef.current?.abort();
+        const ac = new AbortController();
+        sendSpaceWatchAbortRef.current = ac;
+        void (async () => {
+          const result = await pollSpaceTransferConfirmation(
+            {
+              subspace: row.subspace,
+              spaceName: row.spaceName,
+              transferTxid: row.transferTxid!,
+              recipientScriptPubKeyHex: row.transferRecipientSpk!,
+              transferDirection: 'send',
+            },
+            { signal: ac.signal }
+          );
+          if (!result.ok) return;
+          const handoff = transferHandoffFromRow(row);
+          const patch: Partial<MySpaceRow> = {
+            status: 'sent',
+            chainPresence: 'on-chain',
+            ...(handoff ? { transferHandoff: { ...handoff, confirmedAt: Date.now() } } : {}),
+          };
+          await patchMySpaceRowInStorage(row.subspace, row.spaceName, patch);
+          setSpaceData((prev) => (prev ? { ...prev, ...patch } : prev));
+          toast.success('Transfer confirmed on-chain (Sent)');
+        })();
+      },
+    []
+  );
+
+  useEffect(() => {
+    if (spaceData?.status === 'sending') {
+      runSendSpaceTransferWatch(spaceData);
+    }
+    return () => {
+      sendSpaceWatchAbortRef.current?.abort();
+    };
+  }, [
+    spaceData?.status,
+    spaceData?.transferTxid,
+    spaceData?.transferRecipientSpk,
+    spaceData?.subspace,
+    spaceData?.spaceName,
+    runSendSpaceTransferWatch,
+  ]);
+
+  const handleSendSpaceRecipient = useCallback(
     (spaceAddress: string) => {
       const normalized = spaceAddress.trim();
-      console.log('[Subspace] Send Space — recipient space address:', normalized, {
-        subspace,
-        spaceName,
-        handle: handleForHexTool,
-      });
+      void (async () => {
+        const senderSpk = await ensureSenderScriptPubKeyHex();
+        if (!senderSpk) {
+          toast.error(
+            'Missing script pubkey for this handle — wait for chain check or open this space from My Spaces again'
+          );
+          return;
+        }
+        if (!isValidSpaceAddress(normalized)) {
+          toast.error('Invalid space address');
+          return;
+        }
+        const recipientSpk = spaceAddressToScriptPubKeyHex(normalized);
+        const taprootTo = spaceAddressToTaprootAddress(normalized);
+        if (!recipientSpk || !taprootTo) {
+          toast.error('Could not decode recipient space address');
+          return;
+        }
+        if (recipientSpk.toLowerCase() === senderSpk.toLowerCase()) {
+          toast.error('Cannot send to your own space address');
+          return;
+        }
+        const bitcoinNetwork = (getChainsConfig().bitcoin as { network?: string } | undefined)
+          ?.network;
+        const ownTaproot = scriptPubKeyHexToTaprootAddress(senderSpk, bitcoinNetwork);
+        const ownSpaceAddr = ownTaproot ? taprootAddressToSpaceAddress(ownTaproot) : null;
+        if (ownSpaceAddr) {
+          const ownHrp = ownSpaceAddr.split('1')[0]?.toLowerCase();
+          const recHrp = normalized.split('1')[0]?.toLowerCase();
+          if (ownHrp && recHrp && ownHrp !== recHrp) {
+            toast.error('Recipient must use the same network as this wallet');
+            return;
+          }
+        }
+        setSendSpaceRecipient(normalized);
+        setSendSpaceModalStep('quoting');
+        try {
+          const senderRow: MySpaceRow =
+            spaceData?.scriptPubKeyHex?.trim().toLowerCase() === senderSpk.toLowerCase() && spaceData
+              ? spaceData
+              : {
+                  subspace,
+                  spaceName: spaceName.toLowerCase(),
+                  scriptPubKeyHex: senderSpk,
+                  ...(spaceData ?? {}),
+                };
+          const { nums } = await fetchListnumsBySpk(senderSpk);
+          if (nums.length === 0) {
+            throw new Error('No on-chain num found for this handle');
+          }
+          const last = nums[nums.length - 1];
+          const priorTxid = extractTxidFromListnumsEntry(last);
+          if (!priorTxid) {
+            throw new Error('listnums did not return a prior transaction id');
+          }
+          let dataHex = senderRow?.listnumsLastDataHex?.trim() ?? '';
+          if (last && typeof last === 'object' && 'data' in last) {
+            const d = (last as { data?: unknown }).data;
+            if (typeof d === 'string' && d.trim()) dataHex = d.trim();
+          }
+          const dest = await resolveTaprootForScriptPubKey(senderSpk, {
+            derivationPath: senderRow?.taprootDerivationPath ?? spaceData?.taprootDerivationPath,
+            walletId: currentWalletId,
+          });
+          if (!dest) {
+            throw new Error('Could not resolve signing path for this handle');
+          }
+          const fundingIdx = Number.isFinite(FUNDING_BTC_ACCOUNT_INDEX) ? FUNDING_BTC_ACCOUNT_INDEX : 0;
+          const params: UpdateOnchainHexParams = {
+            network: 'bitcoin',
+            fundingAccountIndex: fundingIdx,
+            options: {
+              to: taprootTo,
+              hex: dataHex,
+              priorTx: priorTxid,
+              priorAccountRelativePath: dest.priorAccountRelativePath,
+              confirmationTarget: 1,
+            },
+          };
+          const [{ txHex, fee }, recordSeq] = await Promise.all([
+            WDKSpaces.quoteUpdateTransactionWithHexTX(params),
+            resolveSenderRecordSeq(`${subspace}@${spaceName.toLowerCase()}`, senderRow),
+          ]);
+          setSendSpaceRecordSeq(recordSeq);
+          setSendSpaceQuotedHex(txHex);
+          const feeNum = fee != null && fee !== '' ? Number(fee) : NaN;
+          setSendSpaceQuotedFeeSats(Number.isFinite(feeNum) ? Math.max(0, Math.round(feeNum)) : null);
+          setSendSpaceModalStep('review');
+        } catch (e) {
+          console.error('[Subspace] Send Space quote:', e);
+          toast.error(e instanceof Error ? e.message : 'Transfer quote failed');
+          setSendSpaceModalStep('hidden');
+        }
+      })();
     },
-    [subspace, spaceName, handleForHexTool]
+    [spaceData, currentWalletId, ensureSenderScriptPubKeyHex]
   );
+
+  const handleSendSpaceBroadcast = useCallback(async () => {
+    if (!sendSpaceQuotedHex.trim() || !spaceData) {
+      toast.error('Missing quoted transaction');
+      return;
+    }
+    const recipientSpk = spaceAddressToScriptPubKeyHex(sendSpaceRecipient);
+    if (!recipientSpk) {
+      toast.error('Invalid recipient');
+      return;
+    }
+    setSendSpaceModalStep('broadcasting');
+    try {
+      const fundingIdx = Number.isFinite(FUNDING_BTC_ACCOUNT_INDEX) ? FUNDING_BTC_ACCOUNT_INDEX : 0;
+      const { hash } = await WDKSpaces.broadcastRawTransaction({
+        network: 'bitcoin',
+        fundingAccountIndex: fundingIdx,
+        hex: sendSpaceQuotedHex,
+      });
+      const spaceLower = spaceName.toLowerCase();
+      const handoff: SpaceTransferHandoffRecord = {
+        txid: hash.toLowerCase(),
+        to: sendSpaceRecipient.trim(),
+        toSpk: recipientSpk,
+        ...(sendSpaceRecordSeq != null ? { seq: sendSpaceRecordSeq } : {}),
+        ...(sendSpaceQuotedFeeSats != null ? { feeSats: sendSpaceQuotedFeeSats } : {}),
+        broadcastAt: Date.now(),
+      };
+      const patch: Partial<MySpaceRow> = {
+        status: 'sending',
+        transferTxid: hash,
+        transferRecipient: sendSpaceRecipient.trim(),
+        transferRecipientSpk: recipientSpk,
+        transferDirection: 'send',
+        ...(sendSpaceRecordSeq != null ? { transferRecordSeq: sendSpaceRecordSeq } : {}),
+        transferHandoff: handoff,
+      };
+      await patchMySpaceRowInStorage(subspace, spaceLower, patch);
+      setSpaceData((prev) => (prev ? { ...prev, ...patch } : prev));
+      setSendSpaceTransferUri(encodeSpaceTransferHandoff(subspace.trim(), spaceLower, handoff));
+      setSendSpaceModalStep('handoff');
+      requestSpaceTransferPoll({
+        subspace: subspace.trim(),
+        spaceName: spaceLower,
+        transferTxid: hash,
+        recipientScriptPubKeyHex: recipientSpk,
+        transferDirection: 'send',
+      });
+      toast.success(`Transfer broadcast — ${hash.slice(0, 16)}…`);
+    } catch (e) {
+      console.error('[Subspace] Send Space broadcast:', e);
+      toast.error(e instanceof Error ? e.message : 'Broadcast failed');
+      setSendSpaceModalStep('review');
+    }
+  }, [
+    sendSpaceQuotedHex,
+    sendSpaceQuotedFeeSats,
+    sendSpaceRecipient,
+    sendSpaceRecordSeq,
+    spaceData,
+    subspace,
+    spaceName,
+  ]);
 
   const clearScannedSpaceAddressParam = useCallback(() => {
     try {
@@ -2099,7 +2442,18 @@ export default function SubspaceScreen() {
             </TouchableOpacity>
           </View>
 
-          {hasPendingOnchainUpdate ? (
+          {sendSpaceTransferUri &&
+          (spaceData?.status === 'sending' || spaceData?.status === 'sent') ? (
+            <TouchableOpacity
+              style={styles.updateOnchainButton}
+              onPress={() => setSendSpaceModalStep('handoff')}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.updateOnchainButtonText}>Show transfer handoff</Text>
+            </TouchableOpacity>
+          ) : null}
+
+          {hasPendingOnchainUpdate && !transferReadOnly ? (
             <TouchableOpacity
               style={styles.updateOnchainButton}
               onPress={() => setShowUpdateOnchainModal(true)}
@@ -2438,6 +2792,145 @@ export default function SubspaceScreen() {
       </Modal>
       ) : null}
 
+      {sendSpaceModalStep !== 'hidden' ? (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          onRequestClose={() => {
+            if (sendSpaceModalStep === 'quoting' || sendSpaceModalStep === 'broadcasting') return;
+            setSendSpaceModalStep('hidden');
+          }}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalContent}>
+              <Text style={styles.modalTitle}>Send Space</Text>
+              {sendSpaceModalStep === 'quoting' ? (
+                <View style={styles.modalPurchaseButtonContent}>
+                  <ActivityIndicator color={colors.primary} />
+                  <Text style={styles.updateOnchainHint}>Quoting transfer transaction…</Text>
+                </View>
+              ) : null}
+              {sendSpaceModalStep === 'review' || sendSpaceModalStep === 'broadcasting' ? (
+                <>
+                  <Text style={styles.updateOnchainHint}>Recipient: {sendSpaceRecipient}</Text>
+                  <Text style={styles.updateOnchainEstimateLabel}>Network fee (estimate)</Text>
+                  <Text style={styles.updateOnchainEstimateValue}>
+                    {sendSpaceQuotedFeeSats != null
+                      ? `${sendSpaceQuotedFeeSats.toLocaleString()} sats`
+                      : '—'}
+                  </Text>
+                  <Text style={styles.updateOnchainEstimateLabel}>Raw transaction</Text>
+                  <TextInput
+                    style={styles.sendSpaceHexInput}
+                    value={sendSpaceQuotedHex}
+                    multiline
+                    editable={false}
+                    selectTextOnFocus
+                  />
+                  <TouchableOpacity
+                    style={styles.sendSpaceCopyHexButton}
+                    onPress={() => {
+                      void Clipboard.setStringAsync(sendSpaceQuotedHex).then(() =>
+                        toast.success('Raw transaction copied')
+                      );
+                    }}
+                    disabled={!sendSpaceQuotedHex}
+                    accessibilityRole="button"
+                    accessibilityLabel="Copy raw transaction hex"
+                  >
+                    <Text style={styles.sendSpaceCopyHexButtonText}>Copy raw transaction</Text>
+                  </TouchableOpacity>
+                  <View style={styles.modalButtonRow}>
+                    <TouchableOpacity
+                      style={styles.modalCancelButton}
+                      onPress={() => setSendSpaceModalStep('hidden')}
+                      disabled={sendSpaceModalStep === 'broadcasting'}
+                    >
+                      <Text style={styles.modalCancelButtonText}>Cancel</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[
+                        styles.modalPurchaseButton,
+                        sendSpaceModalStep === 'broadcasting' && styles.modalPurchaseButtonDisabled,
+                      ]}
+                      onPress={() => void handleSendSpaceBroadcast()}
+                      disabled={sendSpaceModalStep === 'broadcasting'}
+                    >
+                      {sendSpaceModalStep === 'broadcasting' ? (
+                        <ActivityIndicator color={colors.black} />
+                      ) : (
+                        <Text style={styles.modalPurchaseButtonText}>Broadcast</Text>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                </>
+              ) : null}
+              {sendSpaceModalStep === 'handoff' ? (
+                <ScrollView
+                  keyboardShouldPersistTaps="handled"
+                  bounces={false}
+                  showsVerticalScrollIndicator={false}
+                >
+                  <Text style={styles.updateOnchainHint}>
+                    {spaceData?.status === 'sent'
+                      ? 'Confirmed on-chain. The receiver can import (or re-import) this transfer now.'
+                      : 'Share this QR or link so the receiver can import the transfer. Their wallet watches for confirmation.'}
+                  </Text>
+                  {sendSpaceTransferUri ? (
+                    <View style={styles.sendSpaceQrWrap}>
+                      <QRCode value={sendSpaceTransferUri} size={200} />
+                    </View>
+                  ) : null}
+                  {(() => {
+                    const handoff = spaceData ? transferHandoffFromRow(spaceData) : null;
+                    if (!handoff) return null;
+                    const details: [string, string][] = [
+                      ['Status', spaceData?.status === 'sent' ? 'Sent (confirmed)' : 'Sending'],
+                      ['Transaction', handoff.txid],
+                      ['Recipient', handoff.to],
+                      ['Record SEQ', handoff.seq != null ? String(handoff.seq) : '—'],
+                      [
+                        'Network fee',
+                        handoff.feeSats != null ? `${handoff.feeSats.toLocaleString()} sats` : '—',
+                      ],
+                      ['Broadcast', formatHandoffTime(handoff.broadcastAt)],
+                      ['Confirmed', formatHandoffTime(handoff.confirmedAt)],
+                    ];
+                    return (
+                      <View style={styles.sendSpaceHandoffDetails}>
+                        {details.map(([label, value]) => (
+                          <View key={label} style={styles.sendSpaceHandoffDetailRow}>
+                            <Text style={styles.updateOnchainEstimateLabel}>{label}</Text>
+                            <Text style={styles.sendSpaceHandoffDetailValue} selectable>
+                              {value}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    );
+                  })()}
+                  <TouchableOpacity
+                    style={styles.updateOnchainButton}
+                    onPress={() => void Clipboard.setStringAsync(sendSpaceTransferUri)}
+                  >
+                    <Text style={styles.updateOnchainButtonText}>Copy handoff text</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.sendSpaceHandoffDismissButton}
+                    onPress={() => setSendSpaceModalStep('hidden')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Dismiss transfer handoff"
+                  >
+                    <Text style={styles.modalCancelButtonText}>Close</Text>
+                  </TouchableOpacity>
+                </ScrollView>
+              ) : null}
+            </View>
+          </View>
+        </Modal>
+      ) : null}
+
     </View>
     ),
     [
@@ -2492,13 +2985,34 @@ export default function SubspaceScreen() {
       handleQuoteOnchainUpdate,
       handleConfirmOnchainBroadcast,
       handleForHexTool,
+      sendSpaceModalStep,
+      sendSpaceRecipient,
+      sendSpaceQuotedHex,
+      sendSpaceQuotedFeeSats,
+      sendSpaceTransferUri,
+      handleSendSpaceBroadcast,
+      transferReadOnly,
     ]
   );
+
+  useEffect(() => {
+    if (!spaceData || sendSpaceTransferUri) return;
+    if (spaceData.status !== 'sending' && spaceData.status !== 'sent') return;
+    const handoff = transferHandoffFromRow(spaceData);
+    if (!handoff) return;
+    try {
+      setSendSpaceTransferUri(
+        encodeSpaceTransferHandoff(spaceData.subspace, spaceData.spaceName, handoff)
+      );
+    } catch {
+      /* ignore */
+    }
+  }, [spaceData, sendSpaceTransferUri]);
 
   return (
     <SendSpaceModalProvider
       onScan={handleSendSpaceScan}
-      onRecipient={logSendSpaceRecipient}
+      onRecipient={handleSendSpaceRecipient}
       scannedSpaceAddress={scannedSpaceAddress}
       onScannedSpaceAddressConsumed={clearScannedSpaceAddressParam}
     >
@@ -2823,5 +3337,57 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     color: colors.black,
+  },
+  sendSpaceHexInput: {
+    maxHeight: 120,
+    borderWidth: 1,
+    borderColor: colors.borderDark,
+    borderRadius: 8,
+    padding: 10,
+    color: colors.text,
+    fontSize: 12,
+    marginBottom: 12,
+  },
+  sendSpaceQrWrap: {
+    alignItems: 'center',
+    marginVertical: 16,
+  },
+  sendSpaceCopyHexButton: {
+    alignSelf: 'flex-start',
+    marginTop: 8,
+    marginBottom: 12,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: colors.borderDark,
+    backgroundColor: colors.card,
+  },
+  sendSpaceCopyHexButtonText: {
+    color: colors.text,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  sendSpaceHandoffDetails: {
+    marginTop: 4,
+    marginBottom: 8,
+  },
+  sendSpaceHandoffDetailRow: {
+    marginBottom: 6,
+  },
+  sendSpaceHandoffDetailValue: {
+    color: colors.text,
+    fontSize: 13,
+    fontFamily: 'monospace',
+  },
+  sendSpaceHandoffDismissButton: {
+    marginTop: 12,
+    backgroundColor: colors.card,
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: colors.borderDark,
   },
 });

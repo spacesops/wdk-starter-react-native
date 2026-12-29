@@ -168,6 +168,24 @@ export const WDKSpaces = {
     return fee != null ? { txHex, fee } : { txHex };
   },
 
+  async broadcastRawTransaction(params: {
+    network: string;
+    fundingAccountIndex: number;
+    hex: string;
+  }): Promise<{ hash: string }> {
+    const result = await AccountService.callAccountMethod<{ hash?: string }>(
+      params.network,
+      params.fundingAccountIndex,
+      'broadcastRawTransaction',
+      { hex: params.hex.trim() }
+    );
+    const hash = result?.hash ? String(result.hash) : '';
+    if (!hash) {
+      throw new Error('broadcastRawTransaction returned no transaction hash');
+    }
+    return { hash };
+  },
+
   async updateTransactionWithHex(
     params: UpdateOnchainHexParams
   ): Promise<{ hash: string; fee: string }> {

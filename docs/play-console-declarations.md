@@ -4,6 +4,8 @@ Internal record of **Phase 1** declarations accepted when creating **Spaces** on
 
 Use this document when completing Play Console setup for closed beta ([`ANDROID_BETA.md`](../ANDROID_BETA.md) Phase 2).
 
+**Trader / non-trader declaration (EEA/UK):** follow [`play-trader-status-checklist.md`](./play-trader-status-checklist.md).
+
 ---
 
 ## App record

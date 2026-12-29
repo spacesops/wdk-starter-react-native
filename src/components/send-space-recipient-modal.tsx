@@ -18,6 +18,10 @@ type SendSpaceRecipientModalProps = {
   onRequestClose: () => void;
   onScan: () => void;
   onRecipient: (spaceAddress: string) => void;
+  title?: string;
+  hint?: string;
+  validate?: (text: string) => boolean;
+  invalidMessage?: string;
 };
 
 export default function SendSpaceRecipientModal({
@@ -25,6 +29,10 @@ export default function SendSpaceRecipientModal({
   onRequestClose,
   onScan,
   onRecipient,
+  title = 'Send Space',
+  hint = "Scan, paste, or type the recipient's space address (bcs1… / tbs1…).",
+  validate = isValidSpaceAddress,
+  invalidMessage = 'Enter a valid space address (bcs1…, tbs1…, or bcrts1…)',
 }: SendSpaceRecipientModalProps) {
   const [manualEntry, setManualEntry] = useState(false);
   const [manualAddress, setManualAddress] = useState('');
@@ -39,13 +47,13 @@ export default function SendSpaceRecipientModal({
   const confirmRecipient = useCallback(
     (text: string) => {
       const trimmed = text.trim();
-      if (!isValidSpaceAddress(trimmed)) {
-        toast.error('Enter a valid space address (bcs1…, tbs1…, or bcrts1…)');
+      if (!validate(trimmed)) {
+        toast.error(invalidMessage);
         return;
       }
       onRecipient(trimmed);
     },
-    [onRecipient]
+    [onRecipient, validate, invalidMessage]
   );
 
   const handlePaste = useCallback(async () => {
@@ -80,10 +88,8 @@ export default function SendSpaceRecipientModal({
     >
       <View style={styles.modalOverlay}>
         <View style={styles.modalContent}>
-          <Text style={styles.modalTitle}>Send Space</Text>
-          <Text style={styles.hint}>
-            Scan, paste, or type the recipient&apos;s space address (bcs1… / tbs1…).
-          </Text>
+          <Text style={styles.modalTitle}>{title}</Text>
+          <Text style={styles.hint}>{hint}</Text>
           <TouchableOpacity
             style={[styles.actionButton, styles.actionButtonPrimary]}
             onPress={onScan}

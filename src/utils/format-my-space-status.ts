@@ -37,6 +37,9 @@ export function formatMySpaceHandleStatusLabel(
 
   if (space.status === 'certificate_pending') return 'Preparing Certificate';
   if (space.status === 'certificate_delivered') return 'Certificate Ready';
+  if (space.status === 'sending') return 'Sending';
+  if (space.status === 'sent') return 'Sent';
+  if (space.status === 'receiving') return 'Receiving';
 
   if (space.chainPresence === 'on-chain') return 'On-chain';
   if (

@@ -18,6 +18,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors } from '@/constants/colors';
 import { isValidSpaceAddress } from '@/utils/taproot-address-to-spk';
+import { parseSpaceTransferPayload } from '@/utils/space-transfer-payload';
 
 const { width: screenWidth } = Dimensions.get('window');
 const qrSize = screenWidth * 0.7;
@@ -28,6 +29,7 @@ export default function ScanQRScreen() {
   const { returnRoute, scanMode, ...params } = useLocalSearchParams();
   const isMnemonicMode = scanMode === 'mnemonic';
   const isSpaceAddressMode = scanMode === 'spaceAddress';
+  const isSpaceTransferMode = scanMode === 'spaceTransfer';
   const [permission, requestPermission] = useCameraPermissions();
   const [scanned, setScanned] = useState(false);
   const [hasAsked, setHasAsked] = useState(false);
@@ -59,6 +61,18 @@ export default function ScanQRScreen() {
         invalidChecksumBody: '',
       };
     }
+    if (isSpaceTransferMode) {
+      return {
+        permissionBody:
+          'Scanning a transfer QR needs the camera. You can turn it on in Settings, or go back and paste the link instead.',
+        title: 'Scan space transfer handoff.',
+        subtitle: 'Hold your phone up to the sender’s transfer QR (spacestransfer:…).',
+        scanLabel: 'Scan transfer',
+        invalidTitle: 'Invalid QR Code',
+        invalidBody: 'The scanned code is not a valid spacestransfer: link.',
+        invalidChecksumBody: '',
+      };
+    }
     return {
       permissionBody:
         'Scanning a QR code needs the camera. You can turn it on in Settings, or go back and paste the address instead.',
@@ -69,7 +83,7 @@ export default function ScanQRScreen() {
       invalidBody: 'The scanned QR code does not contain a valid address.',
       invalidChecksumBody: '',
     };
-  }, [isMnemonicMode, isSpaceAddressMode]);
+  }, [isMnemonicMode, isSpaceAddressMode, isSpaceTransferMode]);
 
   const handleBarCodeScanned = useCallback(
     ({ data }: { type: string; data: string }) => {
@@ -111,6 +125,29 @@ export default function ScanQRScreen() {
       }
 
       const trimmed = data?.trim() ?? '';
+      if (isSpaceTransferMode) {
+        if (!parseSpaceTransferPayload(trimmed)) {
+          Alert.alert(copy.invalidTitle, copy.invalidBody, [
+            {
+              text: 'Try Again',
+              onPress: () => setScanned(false),
+            },
+          ]);
+          return;
+        }
+        if (returnRoute) {
+          router.replace({
+            pathname: returnRoute as any,
+            params: { scannedSpaceTransfer: trimmed, ...params },
+          });
+        } else {
+          router.replace({
+            pathname: '/spaces',
+            params: { scannedSpaceTransfer: trimmed },
+          });
+        }
+        return;
+      }
       if (isSpaceAddressMode) {
         if (!isValidSpaceAddress(trimmed)) {
           Alert.alert(copy.invalidTitle, copy.invalidBody, [
@@ -154,7 +191,7 @@ export default function ScanQRScreen() {
         });
       }
     },
-    [scanned, router, returnRoute, params, isMnemonicMode, isSpaceAddressMode, copy]
+    [scanned, router, returnRoute, params, isMnemonicMode, isSpaceAddressMode, isSpaceTransferMode, copy]
   );
 
   const handleClose = useCallback(() => {

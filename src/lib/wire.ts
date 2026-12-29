@@ -506,6 +506,18 @@ export function encodePublishRecordSet(visibleRows: RecordRow[], seqVersion: num
   return encodeRecordSet(buildEditableWireRows(visible, nextPublishSeqVersion(seqVersion)));
 }
 
+/** SEQ version from a SIP-07 record-set hex, or null when absent or undecodable. */
+export function readSeqVersionFromRecordsHex(hex: string | undefined | null): number | null {
+  const h = hex?.trim() ?? '';
+  if (!h || h.length % 2 !== 0 || !isValidHex(h)) return null;
+  try {
+    const seqRow = decodeRecordSet(hexToBytes(h.toUpperCase())).find((r) => r.recordType === 'seq');
+    return seqRow?.version ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Decode wire bytes, drop SEQ/SIG, and rebuild hex from editable records only. */
 export function editableHexFromWireBytes(bytes: Uint8Array): string {
   const { seqVersion, visibleRows } = splitInternalWireRows(decodeRecordSet(bytes));

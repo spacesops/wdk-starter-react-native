@@ -160,6 +160,72 @@ export function taprootAddressToSpaceAddress(taprootAddress: string): string | n
   return `${spaceHrp}1${combined.map((v) => CHARSET[v]).join('')}`;
 }
 
+const SPACE_HRP_TO_TAPROOT: Record<string, string> = {
+  bcs: 'bc',
+  tbs: 'tb',
+  bcrts: 'bcrt',
+};
+
+function decodeSpaceBech32mWitness(address: string): { hrp: string; witnessData: number[] } | null {
+  const raw = address.trim();
+  const sep = raw.lastIndexOf('1');
+  if (sep < 1) return null;
+  const hrp = raw.slice(0, sep).toLowerCase();
+  if (!SPACE_HRP_TO_TAPROOT[hrp]) return null;
+  const dataPart = raw.slice(sep + 1).toLowerCase();
+  const values: number[] = [];
+  for (const ch of dataPart) {
+    const idx = CHARSET.indexOf(ch);
+    if (idx < 0) return null;
+    values.push(idx);
+  }
+  if (values.length < 7) return null;
+  if (polymod(hrpExpand(hrp).concat(values)) !== BECH32M_CONST) return null;
+  const witnessData = values.slice(0, -6);
+  const version = witnessData[0];
+  const program = convertBits(witnessData.slice(1), 5, 8, false);
+  if (version !== 1 || !program || program.length !== 32) return null;
+  return { hrp, witnessData };
+}
+
+/**
+ * Space address → Bitcoin P2TR address (inverse of `taprootAddressToSpaceAddress`).
+ */
+export function spaceAddressToTaprootAddress(spaceAddress: string): string | null {
+  const decoded = decodeSpaceBech32mWitness(spaceAddress);
+  if (!decoded) return null;
+  const taprootHrp = SPACE_HRP_TO_TAPROOT[decoded.hrp];
+  if (!taprootHrp) return null;
+  const combined = decoded.witnessData.concat(createChecksum(taprootHrp, decoded.witnessData));
+  return `${taprootHrp}1${combined.map((v) => CHARSET[v]).join('')}`;
+}
+
+/** Space address → P2TR scriptPubKey hex (`5120` + x-only pubkey). */
+export function spaceAddressToScriptPubKeyHex(spaceAddress: string): string | null {
+  const taproot = spaceAddressToTaprootAddress(spaceAddress);
+  if (!taproot) return null;
+  return taprootAddressToScriptPubKeyHex(taproot);
+}
+
+/** Decode recipient input (space `bcs1…` or Taproot `bc1p…`) to P2TR scriptPubKey hex. */
+export function scriptPubKeyHexForRecipientAddress(input: string): string | null {
+  const t = input.trim();
+  if (!t) return null;
+  return spaceAddressToScriptPubKeyHex(t) ?? taprootAddressToScriptPubKeyHex(t);
+}
+
+/** Canonical space address for comparisons (`bcs1…` / `tbs1…`). */
+export function canonicalSpaceAddressFromRecipient(input: string): string | null {
+  const t = input.trim();
+  if (!t) return null;
+  if (isValidSpaceAddress(t)) {
+    const tap = spaceAddressToTaprootAddress(t);
+    if (tap) return taprootAddressToSpaceAddress(tap);
+    return t;
+  }
+  return taprootAddressToSpaceAddress(t);
+}
+
 /** Validates a Spaces network bech32m address (`bcs1…`, `tbs1…`, `bcrts1…`). */
 export function isValidSpaceAddress(address: string): boolean {
   const raw = address.trim();

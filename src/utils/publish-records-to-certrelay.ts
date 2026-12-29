@@ -164,6 +164,8 @@ export type PublishRecordsToCertrelayParams = {
   derivationPath?: string;
   walletId?: string;
   relayUrls?: string[];
+  /** Published SEQ must exceed this (e.g. the sender's SEQ after a transfer). */
+  minSeqVersion?: number;
 };
 
 /**
@@ -172,7 +174,7 @@ export type PublishRecordsToCertrelayParams = {
  */
 export async function publishRecordsToCertrelay(
   params: PublishRecordsToCertrelayParams
-): Promise<{ peerUrl: string }> {
+): Promise<{ peerUrl: string; publishedSeq?: number }> {
   const handleTrimmed = params.handle.trim();
   if (!handleTrimmed) {
     throw new Error('Handle is required to publish records.');
@@ -191,14 +193,19 @@ export async function publishRecordsToCertrelay(
   });
 
   let recordsWireBytes = new Uint8Array(0);
+  let publishedSeq: number | undefined;
   const lib = await import('@spacesprotocol/react-native-libveritas');
   if (wireHex.length > 0) {
     const decoded = decodeRecordSet(hexToBytes(wireHex.toUpperCase()));
-    const { seqVersion, visibleRows } = splitInternalWireRows(decoded);
+    const split = splitInternalWireRows(decoded);
+    const visibleRows = split.visibleRows;
+    const seqVersion = Math.max(split.seqVersion, params.minSeqVersion ?? 0);
     recordsWireBytes = encodePublishRecordSet(visibleRows, seqVersion);
+    publishedSeq = seqVersion + 1;
     publishDebug('wire prepared', {
       currentSeq: seqVersion,
-      publishSeq: seqVersion + 1,
+      minSeq: params.minSeqVersion ?? 0,
+      publishSeq: publishedSeq,
       attributeRecords: visibleRows.length,
       rows: summarizeWireRows(visibleRows),
       editableWireHex: wireHex.slice(0, 120),
@@ -334,7 +341,7 @@ export async function publishRecordsToCertrelay(
 
       const result = await broadcastMessageToRelays(messageBytes, relayUrls);
       publishDebug('publish ok', { peerUrl: result.peerUrl, orderIndex: orderIndex + 1 });
-      return result;
+      return { ...result, publishedSeq };
     } catch (error) {
       lastError = error;
       publishDebugWarn('assembly attempt failed', {

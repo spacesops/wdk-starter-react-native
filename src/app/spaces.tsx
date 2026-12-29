@@ -42,6 +42,8 @@ import {
   getBitcoinTaprootPathPrefix,
 } from '@/utils/spaces-scan-paths';
 import {
+  canonicalSpaceAddressFromRecipient,
+  scriptPubKeyHexForRecipientAddress,
   scriptPubKeyHexToTaprootAddress,
   taprootAddressToSpaceAddress,
 } from '@/utils/taproot-address-to-spk';
@@ -67,6 +69,27 @@ import {
 } from '@/utils/resolve-next-spaces-path';
 import { WDKSpaces } from '@/utils/wdk-spaces';
 import { registerPurchaseStatusPollStarter } from '@/utils/purchase-poll-bridge';
+import {
+  registerMySpaceRowPatcher,
+  registerSpaceTransferPollStarter,
+} from '@/utils/space-transfer-poll-bridge';
+import {
+  parseSpaceTransferPayload,
+  transferHandoffFromRow,
+  type SpaceTransferHandoffRecord,
+} from '@/utils/space-transfer-payload';
+import { pollSpaceTransferConfirmation } from '@/utils/space-transfer-watch';
+import {
+  findReceiveReservationForTransferTo,
+  getActiveReceiveReservation,
+  getReceiveReservationReservedPaths,
+  getReceiveReservationReservedSpks,
+  markReceiveReservationConsumed,
+  upsertReceiveReservation,
+} from '@/utils/receive-reservations';
+import { resolveTaprootForScriptPubKey } from '@/utils/resolve-taproot-for-script-pubkey';
+import SendSpaceRecipientModal from '@/components/send-space-recipient-modal';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import {
   formatAnchorsJsonForLibveritas,
   getAnchorsJSON,
@@ -767,12 +790,14 @@ async function reserveTaprootPathForPurchase(params: {
   const reservedSpks = otherRows
     .map((s) => s.scriptPubKeyHex)
     .filter((spk): spk is string => Boolean(spk?.trim()));
+  const receiveReservedPaths = await getReceiveReservationReservedPaths();
+  const receiveReservedSpks = await getReceiveReservationReservedSpks();
 
   console.log('[Spaces] Resolving next Taproot path (max used index + 1)…');
   const nextPath = await resolveNextAvailableTaprootPath({
     baseUrl,
-    reservedDerivationPaths: reservedPaths,
-    reservedScriptPubKeys: reservedSpks,
+    reservedDerivationPaths: [...reservedPaths, ...receiveReservedPaths],
+    reservedScriptPubKeys: [...reservedSpks, ...receiveReservedSpks],
     mnemonic,
   });
   if (!nextPath) {
@@ -1533,6 +1558,10 @@ export default function SpacesScreen() {
   const [receiveSpaceAddress, setReceiveSpaceAddress] = useState('');
   const [receiveTaprootPath, setReceiveTaprootPath] = useState('');
   const [isResolvingReceiveKey, setIsResolvingReceiveKey] = useState(false);
+  const [receiveScriptPubKeyHex, setReceiveScriptPubKeyHex] = useState('');
+  const [showImportTransferModal, setShowImportTransferModal] = useState(false);
+  const expoRouter = useRouter();
+  const { scannedSpaceTransfer } = useLocalSearchParams<{ scannedSpaceTransfer?: string }>();
   const [txHex, setTxHex] = useState<string>('');
   const [txHexData, setTxHexData] = useState<{
     scriptType: 'P2TR' | 'P2WPKH' | 'P2PKH';
@@ -1560,7 +1589,10 @@ export default function SpacesScreen() {
     | 'cancelled'
     | 'purchasing' // Legacy status for backward compatibility
     | 'requesting' // Free coupon: no transaction needed
-    | 'discovered'; // From Find Spaces scan; no job polling
+    | 'discovered' // From Find Spaces scan; no job polling
+    | 'sending'
+    | 'sent'
+    | 'receiving';
 
   const [mySpaces, setMySpaces] = useState<
     {
@@ -1602,10 +1634,24 @@ export default function SpacesScreen() {
       pipelineFinalizedHoursRemaining?: number | null;
       /** `state.payment_confirmed` from GET /tenant-quotes when off-chain. */
       tenantQuotePaymentConfirmed?: boolean | null;
+      transferTxid?: string;
+      transferRecipient?: string;
+      transferRecipientSpk?: string;
+      transferDirection?: 'send' | 'receive';
+      transferRecordSeq?: number;
+      /** Sender's broadcast transfer details; kept after confirmation for re-showing the handoff. */
+      transferHandoff?: SpaceTransferHandoffRecord;
+      minRecordSeq?: number;
+      lastPublishedRecordSeq?: number;
+      priorTxid?: string;
     }[]
   >([]);
   const mySpacesRef = useRef(mySpaces);
   mySpacesRef.current = mySpaces;
+  /** Bumped by local list edits so an in-flight AsyncStorage load can't overwrite them. */
+  const mySpacesLoadSeqRef = useRef(0);
+  const activeTransferPollsRef = useRef(new Set<string>());
+  const transferPollAbortRef = useRef<AbortController | null>(null);
   const [jobPollingState, setJobPollingState] = useState<
     Record<
       number,
@@ -1958,7 +2004,8 @@ export default function SpacesScreen() {
           const subs = subsByKey.get(k);
           const mergedStatus = mergeStatusWithSubsHandle(st, subs?.subsStatus);
           let next = row;
-          if (mergedStatus) {
+          const transferInFlight = row.status === 'receiving' || row.status === 'sending';
+          if (mergedStatus && !transferInFlight) {
             next = { ...next, status: mergedStatus as UnifiedStatus };
           }
           if (subs?.scriptPubkeyHex && !next.scriptPubKeyHex?.trim()) {
@@ -2080,12 +2127,23 @@ export default function SpacesScreen() {
     }
     setIsResolvingReceiveKey(true);
     try {
+      const existing = await getActiveReceiveReservation();
+      if (existing) {
+        setReceiveSpaceAddress(existing.spaceAddress);
+        setReceiveTaprootPath(existing.taprootDerivationPath);
+        setReceiveScriptPubKeyHex(existing.scriptPubKeyHex);
+        setShowReceivePubKeyModal(true);
+        return;
+      }
+
       const reservedPaths = mySpacesRef.current
         .map((s) => s.taprootDerivationPath)
         .filter((path): path is string => Boolean(path?.trim()));
       const reservedSpks = mySpacesRef.current
         .map((s) => s.scriptPubKeyHex)
         .filter((spk): spk is string => Boolean(spk?.trim()));
+      const receiveReservedPaths = await getReceiveReservationReservedPaths();
+      const receiveReservedSpks = await getReceiveReservationReservedSpks();
 
       let mnemonic: string | undefined;
       try {
@@ -2096,8 +2154,8 @@ export default function SpacesScreen() {
 
       const nextPath = await resolveNextAvailableTaprootPath({
         baseUrl: SPACES_API_BASE_URL,
-        reservedDerivationPaths: reservedPaths,
-        reservedScriptPubKeys: reservedSpks,
+        reservedDerivationPaths: [...reservedPaths, ...receiveReservedPaths],
+        reservedScriptPubKeys: [...reservedSpks, ...receiveReservedSpks],
         mnemonic,
       });
 
@@ -2117,8 +2175,15 @@ export default function SpacesScreen() {
         return;
       }
 
+      await upsertReceiveReservation({
+        spaceAddress,
+        scriptPubKeyHex: nextPath.scriptPubKeyHex,
+        taprootDerivationPath: nextPath.fullPath,
+      });
+
       setReceiveSpaceAddress(spaceAddress);
       setReceiveTaprootPath(nextPath.fullPath);
+      setReceiveScriptPubKeyHex(nextPath.scriptPubKeyHex);
       setShowReceivePubKeyModal(true);
     } catch (error) {
       console.error('[Spaces] Receive QR path resolution failed:', error);
@@ -2127,6 +2192,240 @@ export default function SpacesScreen() {
       setIsResolvingReceiveKey(false);
     }
   }, [currentWalletId, isResolvingReceiveKey]);
+
+  const pollSpaceTransferRow = useCallback(
+    async (row: (typeof mySpaces)[number]) => {
+      if (
+        (row.status !== 'receiving' && row.status !== 'sending') ||
+        !row.transferTxid?.trim() ||
+        !row.transferRecipientSpk?.trim()
+      ) {
+        return;
+      }
+      const pollKey = `${row.subspace}@${row.spaceName.toLowerCase()}:${row.transferTxid.trim().toLowerCase()}`;
+      if (activeTransferPollsRef.current.has(pollKey)) {
+        return;
+      }
+      if (!transferPollAbortRef.current || transferPollAbortRef.current.signal.aborted) {
+        transferPollAbortRef.current = new AbortController();
+      }
+      activeTransferPollsRef.current.add(pollKey);
+      let result: Awaited<ReturnType<typeof pollSpaceTransferConfirmation>>;
+      try {
+        console.log('[Spaces] Watching transfer', pollKey, `(${row.transferDirection ?? 'receive'})`);
+        result = await pollSpaceTransferConfirmation(
+          {
+            subspace: row.subspace,
+            spaceName: row.spaceName,
+            transferTxid: row.transferTxid,
+            recipientScriptPubKeyHex: row.transferRecipientSpk,
+            transferDirection: row.transferDirection === 'send' ? 'send' : 'receive',
+          },
+          { signal: transferPollAbortRef.current.signal }
+        );
+      } finally {
+        activeTransferPollsRef.current.delete(pollKey);
+      }
+      if (!result.ok) {
+        console.log('[Spaces] Stopped watching transfer', pollKey, result.reason);
+        return;
+      }
+      mySpacesLoadSeqRef.current += 1;
+      setMySpaces((prev) =>
+        prev.map((s) => {
+          if (s.subspace !== row.subspace || s.spaceName !== row.spaceName) {
+            return s;
+          }
+          const handoff = row.transferDirection === 'send' ? transferHandoffFromRow(s) : null;
+          return {
+            ...s,
+            ...(handoff
+              ? { transferHandoff: { ...handoff, confirmedAt: handoff.confirmedAt ?? Date.now() } }
+              : {}),
+            status: (row.transferDirection === 'send' ? 'sent' : 'purchased') as UnifiedStatus,
+            chainPresence: 'on-chain' as const,
+            priorTxid: row.transferTxid,
+            listnumsLastDataHex: result.dataHex ?? s.listnumsLastDataHex,
+            transferTxid: undefined,
+            transferRecipient: undefined,
+            transferRecipientSpk: undefined,
+            transferDirection: undefined,
+          };
+        })
+      );
+      toast.success(
+        row.transferDirection === 'send'
+          ? 'Transfer confirmed (Sent)'
+          : 'Transfer received — now on-chain'
+      );
+    },
+    []
+  );
+
+  const handleImportSpaceTransfer = useCallback(
+    async (raw: string) => {
+      const payload = parseSpaceTransferPayload(raw);
+      if (!payload) {
+        toast.error('Invalid spacestransfer: link or QR');
+        return;
+      }
+      const payloadSpk = scriptPubKeyHexForRecipientAddress(payload.to);
+      if (!payloadSpk) {
+        toast.error('Transfer payload has an invalid recipient address');
+        return;
+      }
+      const spaceLower = payload.spaceName.toLowerCase();
+      const existing = mySpacesRef.current.find(
+        (s) => s.subspace === payload.subspace && s.spaceName === spaceLower
+      );
+      if (existing) {
+        const existingTxid = (existing.transferTxid ?? existing.priorTxid)?.trim().toLowerCase();
+        const existingStatus = existing.status as string;
+        if (existingTxid === payload.txid.trim().toLowerCase()) {
+          if (existingStatus === 'receiving') {
+            setShowImportTransferModal(false);
+            toast.info('Already importing — checking the chain again');
+            void pollSpaceTransferRow(existing);
+            return;
+          }
+          if (existingStatus === 'purchased') {
+            toast.success('This transfer is already in My Spaces');
+            setShowImportTransferModal(false);
+            return;
+          }
+        }
+        toast.error('Handle already in My Spaces');
+        return;
+      }
+
+      let reservation = await findReceiveReservationForTransferTo(
+        payload.to,
+        `${payload.subspace}@${spaceLower}`
+      );
+      if (!reservation) {
+        const derived = await resolveTaprootForScriptPubKey(payloadSpk, {
+          walletId: currentWalletId ?? undefined,
+        });
+        const derivedSpk = derived?.scriptPubKeyHex?.trim().toLowerCase();
+        const derivedPath = derived?.derivationPath?.trim();
+        if (derivedSpk === payloadSpk.trim().toLowerCase() && derivedPath) {
+          const spaceAddress =
+            canonicalSpaceAddressFromRecipient(payload.to) ??
+            (derived?.address ? taprootAddressToSpaceAddress(derived.address) : null);
+          if (spaceAddress) {
+            reservation = await upsertReceiveReservation({
+              spaceAddress,
+              scriptPubKeyHex: payloadSpk,
+              taprootDerivationPath: derivedPath,
+            });
+          }
+        }
+      }
+      if (
+        !reservation ||
+        reservation.scriptPubKeyHex.trim().toLowerCase() !== payloadSpk.trim().toLowerCase()
+      ) {
+        toast.error(
+          'No matching receive address. Tap the QR icon, share that address with the sender, then import.'
+        );
+        return;
+      }
+
+      const receiveSpaceAddress =
+        reservation.spaceAddress.trim() ||
+        canonicalSpaceAddressFromRecipient(payload.to) ||
+        payload.to.trim();
+      const handle = `${payload.subspace}@${spaceLower}`;
+      const newRow: (typeof mySpaces)[number] = {
+        subspace: payload.subspace,
+        spaceName: spaceLower,
+        handle,
+        status: 'receiving',
+        scriptPubKeyHex: reservation.scriptPubKeyHex,
+        taprootDerivationPath: reservation.taprootDerivationPath,
+        chainPresence: 'off-chain',
+        transferTxid: payload.txid.toLowerCase(),
+        transferRecipient: receiveSpaceAddress,
+        transferRecipientSpk: reservation.scriptPubKeyHex,
+        transferDirection: 'receive',
+        ...(payload.seq != null ? { minRecordSeq: payload.seq } : {}),
+      };
+      let storedRows: (typeof mySpaces)[number][] = [];
+      try {
+        const stored = await AsyncStorage.getItem('mySpaces');
+        storedRows = stored ? JSON.parse(stored) : [];
+      } catch (e) {
+        console.warn('[Spaces] Import transfer: could not read stored mySpaces', e);
+      }
+      const isSameRow = (s: (typeof mySpaces)[number]) =>
+        s.subspace === newRow.subspace && s.spaceName === newRow.spaceName;
+      mySpacesLoadSeqRef.current += 1;
+      setMySpaces((prev) => {
+        const base = prev.length > 0 ? prev : storedRows;
+        return base.some(isSameRow) ? base : [...base, newRow];
+      });
+      await markReceiveReservationConsumed(receiveSpaceAddress, handle);
+      void pollSpaceTransferRow(newRow);
+      setShowImportTransferModal(false);
+      toast.success('Importing transfer — watching the chain');
+    },
+    [currentWalletId, pollSpaceTransferRow]
+  );
+
+  useEffect(() => {
+    return registerSpaceTransferPollStarter((p) => {
+      const row = mySpacesRef.current.find(
+        (s) => s.subspace === p.subspace && s.spaceName === p.spaceName.toLowerCase()
+      );
+      if (row) {
+        void pollSpaceTransferRow(row);
+      }
+    });
+  }, [pollSpaceTransferRow]);
+
+  useEffect(() => {
+    return registerMySpaceRowPatcher((subspaceKey, spaceNameLower, patch) => {
+      const apply = (rows: typeof mySpaces) =>
+        rows.map((s) =>
+          s.subspace === subspaceKey && s.spaceName === spaceNameLower
+            ? ({ ...s, ...patch } as (typeof mySpaces)[number])
+            : s
+        );
+      mySpacesLoadSeqRef.current += 1;
+      mySpacesRef.current = apply(mySpacesRef.current);
+      setMySpaces(apply);
+    });
+  }, []);
+
+  const pollSpaceTransferRowRef = useRef(pollSpaceTransferRow);
+  pollSpaceTransferRowRef.current = pollSpaceTransferRow;
+
+  useEffect(() => {
+    const activePolls = activeTransferPollsRef.current;
+    return () => {
+      transferPollAbortRef.current?.abort();
+      activePolls.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const raw =
+      typeof scannedSpaceTransfer === 'string'
+        ? scannedSpaceTransfer
+        : Array.isArray(scannedSpaceTransfer)
+          ? scannedSpaceTransfer[0]
+          : '';
+    const trimmed = raw?.trim() ?? '';
+    if (!trimmed) {
+      return;
+    }
+    void handleImportSpaceTransfer(trimmed);
+    try {
+      expoRouter.setParams({ scannedSpaceTransfer: '' });
+    } catch {
+      /* ignore */
+    }
+  }, [scannedSpaceTransfer, handleImportSpaceTransfer, expoRouter]);
 
   const handleFindSpaces = async () => {
     const fullPaths = buildSpacesScanDerivationPaths();
@@ -5019,13 +5318,24 @@ export default function SpacesScreen() {
 
   // Load mySpaces from AsyncStorage
   const loadMySpaces = useCallback(async () => {
+    const loadSeq = ++mySpacesLoadSeqRef.current;
     try {
       const stored = await AsyncStorage.getItem('mySpaces');
+      if (loadSeq !== mySpacesLoadSeqRef.current) {
+        console.log('[Spaces] Skipped stale mySpaces load (list changed while reading)');
+        return;
+      }
       if (stored) {
         const loadedSpaces = JSON.parse(stored);
         console.log('[Spaces] Loaded mySpaces from AsyncStorage:', loadedSpaces.length, 'spaces');
         mySpacesRef.current = loadedSpaces;
         setMySpaces(loadedSpaces);
+
+        for (const row of loadedSpaces as (typeof mySpaces)[number][]) {
+          if (row.status === 'receiving' || row.status === 'sending') {
+            void pollSpaceTransferRowRef.current(row);
+          }
+        }
 
         // Resume polling for active jobs
         const terminalStates: UnifiedStatus[] = ['certificate_delivered', 'sptr_delivered', 'expired', 'cancelled'];
@@ -5681,23 +5991,51 @@ export default function SpacesScreen() {
           </View>
         </Modal>
 
+        <SendSpaceRecipientModal
+          visible={showImportTransferModal}
+          onRequestClose={() => setShowImportTransferModal(false)}
+          title="Import Transfer"
+          hint="Scan, paste, or enter the spacestransfer: link from the sender."
+          validate={(text) => parseSpaceTransferPayload(text) != null}
+          invalidMessage="Expected spacestransfer:handle@space?txid=…&to=…"
+          onScan={() => {
+            setShowImportTransferModal(false);
+            router.push({
+              pathname: '/scan-qr',
+              params: { scanMode: 'spaceTransfer', returnRoute: '/spaces' },
+            });
+          }}
+          onRecipient={(text) => void handleImportSpaceTransfer(text)}
+        />
+
         {/* Spaces List Section */}
         <View style={styles.section}>
-          <TouchableOpacity
-            style={styles.collapsibleHeader}
-            onPress={() => setIsMySpacesExpanded(!isMySpacesExpanded)}
-            activeOpacity={0.7}
-          >
-            <View style={styles.collapsibleHeaderLeft}>
-              {isMySpacesExpanded ? (
-                <ChevronDown size={20} color={colors.textSecondary} />
-              ) : (
-                <ChevronRight size={20} color={colors.textSecondary} />
-              )}
-              <AtSign size={20} color={colors.primary} />
-              <Text style={styles.collapsibleHeaderText}>My Spaces</Text>
-            </View>
-          </TouchableOpacity>
+          <View style={styles.collapsibleHeaderRow}>
+            <TouchableOpacity
+              style={styles.collapsibleHeader}
+              onPress={() => setIsMySpacesExpanded(!isMySpacesExpanded)}
+              activeOpacity={0.7}
+            >
+              <View style={styles.collapsibleHeaderLeft}>
+                {isMySpacesExpanded ? (
+                  <ChevronDown size={20} color={colors.textSecondary} />
+                ) : (
+                  <ChevronRight size={20} color={colors.textSecondary} />
+                )}
+                <AtSign size={20} color={colors.primary} />
+                <Text style={styles.collapsibleHeaderText}>My Spaces | Import</Text>
+              </View>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.receiveQrHeaderButton}
+              onPress={() => setShowImportTransferModal(true)}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel="Import a space transfer from sender handoff"
+            >
+              <QrCode size={20} color={colors.primary} />
+            </TouchableOpacity>
+          </View>
 
           {isMySpacesExpanded && (
             <>

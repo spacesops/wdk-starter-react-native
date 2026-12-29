@@ -151,6 +151,7 @@ export default function HexToolScreen() {
     primaryRecordsJson: primaryRecordsJsonParam,
     scriptPubKeyHex: scriptPubKeyHexParam,
     taprootDerivationPath: taprootDerivationPathParam,
+    minRecordSeq: minRecordSeqParam,
   } = useLocalSearchParams<{
     subspace?: string;
     spaceName?: string;
@@ -167,7 +168,14 @@ export default function HexToolScreen() {
     primaryRecordsJson?: string;
     scriptPubKeyHex?: string;
     taprootDerivationPath?: string;
+    /** Record SEQ the next publish must exceed (e.g. sender's SEQ after a transfer). */
+    minRecordSeq?: string;
   }>();
+
+  const minRecordSeq = (() => {
+    const raw = firstParam(minRecordSeqParam);
+    return /^\d{1,15}$/.test(raw) ? Number(raw) : 0;
+  })();
 
   const hexToolMode: HexToolMode = hexToolModeParam === 'attributes' ? 'attributes' : 'fallback';
   const isAttributesMode = hexToolMode === 'attributes';
@@ -249,11 +257,12 @@ export default function HexToolScreen() {
             tryApplyRecordsJson(primaryRecordsJsonParam);
           if (!cancelled) {
             if (applied && applied.visibleRows.length > 0) {
-              setSeqVersion(applied.seqVersion);
+              const seq = Math.max(applied.seqVersion, minRecordSeq);
+              setSeqVersion(seq);
               setTableRows(applied.visibleRows);
-              setHexString(applied.hex);
+              setHexString(bytesToHex(encodeEditableRecordSet(applied.visibleRows, seq)));
             } else {
-              setSeqVersion(0);
+              setSeqVersion(minRecordSeq);
               setTableRows([]);
               setHexString('');
             }
@@ -537,16 +546,38 @@ export default function HexToolScreen() {
       }
       const payload = JSON.parse(rawCert) as { certificate?: unknown };
       const handle = `${subspace.trim()}@${String(spaceName).toLowerCase()}`;
-      await publishRecordsToCertrelay({
+      const { publishedSeq } = await publishRecordsToCertrelay({
         handle,
         recordsWireHex: trimmed,
         certificate: payload.certificate,
         scriptPubKeyHex: scriptPubKeyHexParam.trim(),
         walletId: currentWalletId,
+        minSeqVersion: minRecordSeq,
         ...(typeof taprootDerivationPathParam === 'string' && taprootDerivationPathParam.trim()
           ? { derivationPath: taprootDerivationPathParam.trim() }
           : {}),
       });
+      if (publishedSeq != null) {
+        try {
+          const raw = await AsyncStorage.getItem(MY_SPACES_KEY);
+          if (raw) {
+            const spaces = JSON.parse(raw) as Array<{
+              subspace: string;
+              spaceName: string;
+              [key: string]: unknown;
+            }>;
+            const sn = String(spaceName).toLowerCase();
+            const next = spaces.map((s) =>
+              s.subspace === subspace && s.spaceName === sn
+                ? { ...s, lastPublishedRecordSeq: publishedSeq }
+                : s
+            );
+            await AsyncStorage.setItem(MY_SPACES_KEY, JSON.stringify(next));
+          }
+        } catch (storeErr) {
+          console.warn('[HexTool] could not store published record SEQ', storeErr);
+        }
+      }
       router.back();
     } catch (e) {
       Alert.alert('Publish Failed', e instanceof Error ? e.message : 'Publish failed');
