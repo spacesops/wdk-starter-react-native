@@ -56,4 +56,14 @@ function main() {
   console.log('[ensure-bare-ios-addons] Wrote', path.relative(projectRoot, linked));
 }
 
+function syncMinimumOSVersion() {
+  const syncScript = path.join(__dirname, 'sync-bare-ios-minos.js');
+  execFileSync(process.execPath, [syncScript], {
+    cwd: projectRoot,
+    stdio: 'inherit',
+    env: { ...process.env },
+  });
+}
+
 main();
+syncMinimumOSVersion();
