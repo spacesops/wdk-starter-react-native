@@ -129,7 +129,7 @@ function cacheRootZone(
   lib: LibveritasModule,
   zone: ZoneRecord
 ): void {
-  if (!isRootHandle(zone.handle)) {
+  if (!isRootHandle(zone.keyname)) {
     return;
   }
   let epochHint: CachedRootZone['epochHint'];
@@ -139,7 +139,7 @@ function cacheRootZone(
   } catch {
     epochHint = undefined;
   }
-  rootZoneCache.set(zone.handle, {
+  rootZoneCache.set(zone.keyname, {
     bytes: lib.zoneToBytes(zone).slice(0),
     epochHint,
   });
@@ -412,7 +412,7 @@ export async function resolveSpacesQuery(
       lastVerifyError = null;
       const roundZones = result.verified.zones();
       console.log(
-        `[Spaces] resolveSpacesQuery: verified zones=${roundZones.map((zone) => zone.handle).join(', ')} (peer=${result.peerUrl})`
+        `[Spaces] resolveSpacesQuery: verified zones=${roundZones.map((zone) => zone.keyname).join(', ')} (peer=${result.peerUrl})`
       );
 
       for (const zone of roundZones) {

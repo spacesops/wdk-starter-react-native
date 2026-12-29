@@ -2,7 +2,8 @@ import { bytesToHex } from '@/lib/wire';
 
 /** Minimal zone shape from libveritas — avoids static import of native module. */
 export type ZoneLike = {
-  handle: string;
+  /** libveritas >= 0.6 names this `keyname` (was `handle`); summaries keep `handle`. */
+  keyname: string;
   sovereignty: string;
   canonical: string;
   alias?: string;
@@ -70,7 +71,7 @@ export async function summarizeVerifiedZone(zone: ZoneLike): Promise<VerifiedZon
   ]);
 
   return {
-    handle: zone.handle,
+    handle: zone.keyname,
     sovereignty: zone.sovereignty,
     canonical: zone.canonical,
     alias: zone.alias,

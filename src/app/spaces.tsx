@@ -1689,6 +1689,8 @@ export default function SpacesScreen() {
   const querySearchInFlightRef = useRef(false);
   const [anchorsServerHostname, setAnchorsServerHostname] = useState<string | null>(null);
   const [anchorsReady, setAnchorsReady] = useState(false);
+  const [isAnchorsLoading, setIsAnchorsLoading] = useState(false);
+  const anchorsLoadSeqRef = useRef(0);
   const [querySpacesName, setQuerySpacesName] = useState('');
   const [isQuerySearchInFlight, setIsQuerySearchInFlight] = useState(false);
   const [queryVerifiedZones, setQueryVerifiedZones] = useState<VerifiedZoneSummary[]>([]);
@@ -1712,8 +1714,13 @@ export default function SpacesScreen() {
   };
 
   const loadQueryAnchors = useCallback(async (noDns: boolean) => {
+    const loadSeq = ++anchorsLoadSeqRef.current;
+    setIsAnchorsLoading(true);
     try {
       const result = await getAnchorsJSON({ noDns });
+      if (loadSeq !== anchorsLoadSeqRef.current) {
+        return;
+      }
       if (!result) {
         anchorsJsonRef.current = null;
         anchorsJsonStringRef.current = null;
@@ -1746,6 +1753,9 @@ export default function SpacesScreen() {
         );
       }
     } catch (error) {
+      if (loadSeq !== anchorsLoadSeqRef.current) {
+        return;
+      }
       anchorsJsonRef.current = null;
       anchorsJsonStringRef.current = null;
       anchorsPeerUrlRef.current = null;
@@ -1757,8 +1767,14 @@ export default function SpacesScreen() {
       setAnchorsServerHostname(null);
       setAnchorsReady(false);
       console.warn('[Spaces] getAnchorsJSON failed', error);
+    } finally {
+      if (loadSeq === anchorsLoadSeqRef.current) {
+        setIsAnchorsLoading(false);
+      }
     }
   }, []);
+
+  const queryInputReady = anchorsReady && !isAnchorsLoading;
 
   const handleQuerySubspaceExpanded = useCallback(() => {
     console.log('[Spaces] Query Subspace section expanded');
@@ -6149,15 +6165,23 @@ export default function SpacesScreen() {
           {isQuerySubspaceExpanded && (
             <View style={styles.infoCard}>
               <Text style={styles.infoLabel}>Anchors servers</Text>
-              <Text style={styles.infoValue}>{anchorsServerHostname ?? '—'}</Text>
+              <Text style={styles.infoValue}>
+                {isAnchorsLoading ? 'Loading…' : (anchorsServerHostname ?? '—')}
+              </Text>
+              {isAnchorsLoading && (
+                <View style={styles.queryResultStatusRow}>
+                  <ActivityIndicator size="small" color={colors.textSecondary} />
+                  <Text style={styles.queryResultStatusText}>Loading certrelay servers…</Text>
+                </View>
+              )}
               <View style={styles.querySubspaceRow}>
                 <TextInput
-                  style={[styles.subspaceInput, !anchorsReady && styles.queryInputDisabled]}
-                  placeholder="spaces name"
+                  style={[styles.subspaceInput, !queryInputReady && styles.queryInputDisabled]}
+                  placeholder={isAnchorsLoading ? 'loading servers…' : 'spaces name'}
                   placeholderTextColor={colors.textSecondary}
                   value={querySpacesName}
                   onChangeText={setQuerySpacesName}
-                  editable={anchorsReady}
+                  editable={queryInputReady}
                   keyboardType="email-address"
                   autoComplete="off"
                   textContentType="none"
@@ -6167,17 +6191,17 @@ export default function SpacesScreen() {
                 <TouchableOpacity
                   style={[
                     styles.querySearchButton,
-                    (!anchorsReady || !querySpacesName.trim() || isQuerySearchInFlight) &&
+                    (!queryInputReady || !querySpacesName.trim() || isQuerySearchInFlight) &&
                       styles.querySearchButtonDisabled,
                   ]}
                   onPress={() => void handleQuerySpacesSearch()}
-                  disabled={!anchorsReady || !querySpacesName.trim() || isQuerySearchInFlight}
+                  disabled={!queryInputReady || !querySpacesName.trim() || isQuerySearchInFlight}
                   activeOpacity={0.7}
                 >
                   <Search
                     size={20}
                     color={
-                      anchorsReady && querySpacesName.trim() && !isQuerySearchInFlight
+                      queryInputReady && querySpacesName.trim() && !isQuerySearchInFlight
                         ? colors.text
                         : colors.textSecondary
                     }
